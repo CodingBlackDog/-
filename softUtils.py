@@ -2,10 +2,25 @@ import requests
 import time
 import json
 import logging
+from datetime import datetime
 
 # ===================== 日志配置 =====================
 logging.basicConfig(filename='stock_monitor.log', level=logging.INFO,
                     format='%(asctime)s - %(levelname)s - %(message)s')
+
+# ===================== 判断是否为交易时间 =====================
+def is_market_open():
+    """判断当前是否在 A 股开盘时间（周一到周五的 9:30-11:30, 13:00-15:00）"""
+    now = datetime.now()
+    # 周六日直接返回 False
+    if now.weekday() >= 5:
+        return False
+
+    current = now.hour * 100 + now.minute  # 例如 9:45 → 945
+    # 上午 9:30–11:30，下午 13:00–15:00
+    if (930 <= current <= 1130) or (1300 <= current <= 1500):
+        return True
+    return False
 
 # ===================== PushPlus 推送函数 =====================
 def send_pushplus(msg, token):
@@ -93,10 +108,17 @@ def load_config(file_path="config.json"):
         return None
 
 # ===================== 批量监控 =====================
-def monitor_stock_pairs(pairs, token, threshold=0.02, interval=60, img_url=""):
-    logging.info(f"开始批量监控 {len(pairs)} 对股票，每 {interval} 秒检查一次")
+def monitor_stock_pairs(pairs, token, threshold=0.02, interval=60, img_url="", cooldown=1800):
+    logging.info(f"开始批量监控 {len(pairs)} 对股票，每 {interval} 秒检查一次，冷却时间 {cooldown} 秒")
+    last_alert_time = {}
+
     while True:
         try:
+            if not is_market_open():
+                print(f"[{time.strftime('%H:%M:%S')}] 非交易时间，跳过检查")
+                time.sleep(interval)
+                continue
+
             for stockA, stockB in pairs:
                 changeA, priceA, nameA = get_today_change_vs_prev_close(stockA)
                 changeB, priceB, nameB = get_today_change_vs_prev_close(stockB)
@@ -109,11 +131,19 @@ def monitor_stock_pairs(pairs, token, threshold=0.02, interval=60, img_url=""):
                 print(f"[{time.strftime('%H:%M:%S')}] {stockA}({priceA:.2f}, {changeA:.2%}) vs {stockB}({priceB:.2f}, {changeB:.2%}), 差值: {spread:.2%}")
 
                 if abs(spread) >= threshold:
-                    alert_msg = format_push_message(
-                        stockA, stockB, priceA, priceB, nameA, nameB,
-                        changeA, changeB, spread, threshold, img_url
-                    )
-                    send_pushplus(alert_msg, token)
+                    pair_key = f"{stockA}-{stockB}"
+                    now = time.time()
+                    last_time = last_alert_time.get(pair_key, 0)
+
+                    if now - last_time >= cooldown:
+                        alert_msg = format_push_message(
+                            stockA, stockB, priceA, priceB, nameA, nameB,
+                            changeA, changeB, spread, threshold, img_url
+                        )
+                        send_pushplus(alert_msg, token)
+                        last_alert_time[pair_key] = now
+                    else:
+                        logging.info(f"{pair_key} 已提醒过，冷却中，剩余 {int(cooldown - (now - last_time))} 秒")
 
             time.sleep(interval)
         except KeyboardInterrupt:
@@ -135,10 +165,11 @@ if __name__ == "__main__":
     threshold = config.get("threshold", 0.02)
     interval = config.get("interval", 60)
     pushplus_token = config.get("pushplus_token", "")
-    img_url = config.get("img_url", "")  # 可选图片 URL
+    img_url = config.get("img_url", "")
+    cooldown = config.get("cooldown", 1800)  # 默认 30 分钟
 
     if not stock_pairs or not pushplus_token:
         print("请在 config.json 中配置 stock_pairs 和 pushplus_token")
         exit(1)
 
-    monitor_stock_pairs(stock_pairs, pushplus_token, threshold, interval, img_url)
+    monitor_stock_pairs(stock_pairs, pushplus_token, threshold, interval, img_url, cooldown)
